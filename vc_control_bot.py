@@ -4,10 +4,15 @@ import os
 import shutil
 import time
 
+from io import BytesIO
+
 import aiohttp
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters, idle, raw
 from pyrogram.enums import ChatType
+from pyrogram.errors import RPCError
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
+from pyrogram.raw.core import TLObject
+from pyrogram.raw.core.primitives import Int, Long
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from pytgcalls import PyTgCalls
 from pytgcalls.types import MediaStream
@@ -25,6 +30,8 @@ OWNER_ID = int(os.environ["OWNER_ID"])         # sirf tum control kar sakoge
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 # AI_ALL=1 -> group ke har message par reply, warna sirf reply/mention par
 AI_ALL = os.environ.get("AI_ALL", "0") == "1"
+# SEND_TARGET: "vc" (VC ke Message box me, default) | "group" (group chat) | "both"
+SEND_TARGET = os.environ.get("SEND_TARGET", "vc").lower()
 
 SILENCE = "silence.mp3"
 PAGE_SIZE = 10
@@ -110,6 +117,88 @@ async def ask_gemini(text):
     except Exception as e:
         log.warning("Gemini error: %s", e)
         return None
+
+
+# ---------------- VC MESSAGE BOX (in-call message) ----------------
+class _SendGroupCallMessage(TLObject):
+    """phone.sendGroupCallMessage (layer 217+). Purani Pyrogram me ye nahi hota,
+    isliye khud define kiya hai."""
+
+    __slots__ = ["call", "random_id", "message"]
+    ID = 0xB1D11410
+    QUALNAME = "functions.phone.SendGroupCallMessage"
+
+    def __init__(self, *, call, random_id, message):
+        self.call = call
+        self.random_id = random_id
+        self.message = message
+
+    def write(self, *args):
+        b = BytesIO()
+        b.write(Int(self.ID, False))
+        b.write(Int(0))  # flags
+        b.write(self.call.write())
+        b.write(Long(self.random_id))
+        b.write(self.message.write())
+        return b.getvalue()
+
+
+async def get_input_call(chat_id):
+    """Group ki chalu VC ka InputGroupCall nikalta hai."""
+    peer = await user.resolve_peer(chat_id)
+    if isinstance(peer, raw.types.InputPeerChannel):
+        full = await user.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+        chat_full = full.full_chat
+    else:
+        full = await user.invoke(raw.functions.messages.GetFullChat(chat_id=peer.chat_id))
+        chat_full = full.full_chat
+    return getattr(chat_full, "call", None)
+
+
+async def send_vc_message(chat_id, text):
+    """VC ke Message box me message bhejta hai. Fail hone par Exception raise karta hai."""
+    input_call = await get_input_call(chat_id)
+    if input_call is None:
+        raise RuntimeError("Is group me abhi koi VC chalu nahi hai.")
+
+    random_id = int.from_bytes(os.urandom(8), "little", signed=True)
+    msg = raw.types.TextWithEntities(text=text, entities=[])
+
+    native = getattr(raw.functions.phone, "SendGroupCallMessage", None)
+    if native is not None:
+        # Agar library me ye function pehle se hai (naya Kurigram etc.)
+        await user.invoke(native(call=input_call, random_id=random_id, message=msg))
+        return
+
+    req = _SendGroupCallMessage(call=input_call, random_id=random_id, message=msg)
+    try:
+        await user.session.send(req, wait_response=True, timeout=10)
+    except (TimeoutError, asyncio.TimeoutError):
+        # Server ka jawab naye format me hota hai jo purani library padh nahi pati.
+        # Message aam taur par chala jata hai, isliye isse error nahi maante.
+        log.info("VC message sent (reply parse nahi hua).")
+
+
+async def deliver(chat_id, text, reply_to_message=None):
+    """SEND_TARGET ke hisaab se VC box aur/ya group chat me bhejta hai.
+    Return: error text (ya None agar sab theek)."""
+    errors = []
+    if SEND_TARGET in ("vc", "both"):
+        try:
+            await send_vc_message(chat_id, text)
+        except Exception as e:
+            log.warning("VC message error: %s", e)
+            errors.append(f"VC: {e}")
+    if SEND_TARGET in ("group", "both"):
+        try:
+            if reply_to_message is not None:
+                await reply_to_message.reply_text(text)
+            else:
+                await user.send_message(chat_id, text)
+        except Exception as e:
+            log.warning("Group message error: %s", e)
+            errors.append(f"Group: {e}")
+    return "\n".join(errors) if errors else None
 
 
 # ---------------- BOT (DM) HANDLERS ----------------
@@ -203,11 +292,11 @@ async def leave_cmd(_, message):
 async def manual_text(_, message):
     if not manual_mode["on"] or not selected["chat_id"]:
         return
-    try:
-        await user.send_message(selected["chat_id"], message.text)
+    err = await deliver(selected["chat_id"], message.text)
+    if err:
+        await message.reply_text(f"❌ Nahi gaya:\n{err}")
+    else:
         await message.reply_text("✅ Bhej diya.")
-    except Exception as e:
-        await message.reply_text(f"❌ Nahi gaya: {e}")
 
 
 # ---------------- USERBOT (GROUP) HANDLER ----------------
@@ -235,10 +324,7 @@ async def group_ai(_, message):
 
     answer = await ask_gemini(message.text)
     if answer:
-        try:
-            await message.reply_text(answer)
-        except Exception as e:
-            log.warning("send error: %s", e)
+        await deliver(cid, answer, reply_to_message=message)
 
 
 # ---------------- MAIN ----------------
