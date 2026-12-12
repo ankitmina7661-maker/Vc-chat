@@ -47,6 +47,7 @@ selected = {"chat_id": None, "title": None}
 ai_chats = set()         # jin groups me AI reply ON hai
 manual_mode = {"on": False}
 last_ai_reply = {}       # flood se bachne ke liye cooldown
+play_token = {"n": 0}    # DM audio play ka counter
 
 owner_filter = filters.user(OWNER_ID)
 
@@ -289,6 +290,62 @@ async def leave_cmd(_, message):
         await message.reply_text(f"❌ Error: {e}")
 
 
+async def audio_duration(path):
+    """ffprobe se audio ki length (seconds) nikalta hai."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=nw=1:nk=1", path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        return float(out.decode().strip())
+    except Exception:
+        return 60.0
+
+
+async def back_to_silence(chat_id, delay, token):
+    """Audio khatam hone ke baad VC me wapas silent stream chala deta hai."""
+    await asyncio.sleep(delay)
+    if play_token["n"] != token:
+        return  # beech me nayi audio aa gayi
+    try:
+        await call.play(chat_id, MediaStream(SILENCE, video_flags=MediaStream.Flags.IGNORE))
+    except Exception as e:
+        log.warning("silence restore error: %s", e)
+
+
+async def audio_to_vc(_, message):
+    # document ho to sirf audio type hi lo
+    if message.document and not (message.document.mime_type or "").startswith("audio"):
+        return
+    cid = selected["chat_id"]
+    if not cid:
+        await message.reply_text("Pehle /start se group select karke VC join karao.")
+        return
+
+    status = await message.reply_text("⏳ Audio download ho rahi hai...")
+    os.makedirs("downloads", exist_ok=True)
+    path = None
+    try:
+        path = await message.download(file_name=f"downloads/{message.id}_{int(time.time())}")
+        if not path:
+            raise RuntimeError("download nahi hua")
+
+        duration = await audio_duration(path)
+        play_token["n"] += 1
+        token = play_token["n"]
+
+        await call.play(cid, MediaStream(path, video_flags=MediaStream.Flags.IGNORE))
+        await status.edit_text(f"🔊 VC me play ho rahi hai ({int(duration)} sec): {selected['title']}")
+        asyncio.create_task(back_to_silence(cid, duration + 1.5, token))
+    except Exception as e:
+        log.exception("audio play error")
+        await status.edit_text(
+            f"❌ Play nahi hua: {e}\n(Check: VC chalu hai aur /start se join kiya hai?)"
+        )
+
+
 async def manual_text(_, message):
     if not manual_mode["on"] or not selected["chat_id"]:
         return
@@ -345,6 +402,9 @@ async def main():
     bot.add_handler(MessageHandler(leave_cmd, filters.command("leave") & private_owner))
     bot.add_handler(MessageHandler(
         manual_text, private_owner & filters.text & ~filters.command(["start", "airp", "mrep", "leave"])
+    ))
+    bot.add_handler(MessageHandler(
+        audio_to_vc, private_owner & (filters.voice | filters.audio | filters.document)
     ))
     bot.add_handler(CallbackQueryHandler(callbacks, owner_filter))
     user.add_handler(MessageHandler(group_ai, filters.group & filters.text))
