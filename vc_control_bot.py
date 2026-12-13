@@ -9,7 +9,7 @@ from io import BytesIO
 import aiohttp
 from pyrogram import Client, filters, idle, raw
 from pyrogram.enums import ChatType
-from pyrogram.errors import RPCError
+from pyrogram.errors import AuthKeyDuplicated, RPCError, Unauthorized
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.raw.core import TLObject
 from pyrogram.raw.core.primitives import Int, Long
@@ -32,6 +32,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 AI_ALL = os.environ.get("AI_ALL", "0") == "1"
 # SEND_TARGET: "vc" (VC ke Message box me, default) | "group" (group chat) | "both"
 SEND_TARGET = os.environ.get("SEND_TARGET", "vc").lower()
+# Redeploy ke time purana container band hone ka wait (sec). Isse SESSION invalid hona rukta hai.
+STARTUP_DELAY = int(os.environ.get("STARTUP_DELAY", "25"))
 
 SILENCE = "silence.mp3"
 PAGE_SIZE = 10
@@ -388,6 +390,9 @@ async def group_ai(_, message):
 async def main():
     global bot, user, call, me
     await make_silence()
+    # Purana deployment band hone do, tabhi nayi session connect hogi
+    log.info("%s sec wait (purana deployment band hone ke liye)...", STARTUP_DELAY)
+    await asyncio.sleep(STARTUP_DELAY)
 
     bot = Client("control_bot", api_id=API_ID, api_hash=API_HASH,
                  bot_token=BOT_TOKEN, in_memory=True)
@@ -410,10 +415,36 @@ async def main():
     user.add_handler(MessageHandler(group_ai, filters.group & filters.text))
 
     await bot.start()
-    await user.start()
-    await call.start()
+
+    try:
+        await user.start()
+        await call.start()
+    except (AuthKeyDuplicated, Unauthorized) as e:
+        # SESSION_STRING kharab ho chuki hai. Crash karke baar-baar restart nahi karte,
+        # warna Railway loop me connect karta rahega aur session aur kharab hoga.
+        msg = (
+            f"❌ SESSION_STRING invalid ho gayi: {e}\n\n"
+            "Karo:\n"
+            "1) Railway me sirf EK service/deployment chalao, baaki band karo\n"
+            "2) Ye string kisi aur bot/host par mat chalao\n"
+            "3) Nayi SESSION_STRING banao aur Variables me daalo\n"
+            "4) Deploy karo"
+        )
+        log.error(msg)
+        try:
+            await bot.send_message(OWNER_ID, msg)
+        except Exception:
+            pass
+        await idle()
+        await bot.stop()
+        return
+
     me = await user.get_me()
     log.info("Bot chalu ho gaya. Userbot: %s", me.first_name)
+    try:
+        await bot.send_message(OWNER_ID, "✅ Bot chalu ho gaya. /start bhejo.")
+    except Exception:
+        pass
     await idle()
     await bot.stop()
     await user.stop()
